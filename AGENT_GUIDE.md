@@ -34,9 +34,9 @@ Follow these rules on **every** session:
    - `flow_generate` (images) and `flow_agent_images` cost **0 credits**. Lock the visual style, framing, and characters on stills before spending video credits.
    - Respect pacing limits (**24/hour, 150/day** by default). Queue only what the task needs.
 4. **Always quote credit cost & pass `max_credits` for video.**
-   - Approximate costs: Omni Flash ≈ `7–15` credits · Veo 3.1 Lite `10` · Fast `20` · Quality `100` (depends on slider duration).
+   - Approximate costs at 720p: Omni 1.2 Flash `3` credits a second up to 10 s, then `6` a second · Veo 3.1 Lite `10`. Flow retired Omni 1.1 Flash and Veo 3.1 Fast and Quality on 2026-12-05.
    - State the expected credit cost before queuing video, and always set `max_credits`.
-   - **Ask the user before calling `flow_edit` or `flow_continue`** (these spend credits without a pre-quote).
+   - **Ask the user before calling `flow_edit` or `flow_continue`** (these spend credits without a pre-quote), and before `flow_extend`.
 5. **Wait cleanly — never duplicate calls.**
    - Calls return within ~45 s. If a reply contains `still_working` and a `task_id`, pass that `task_id` to `flow_wait` repeatedly until `finished` is `true`. Never re-submit the same generation.
 6. **Music (`flow_music`).**
@@ -51,7 +51,7 @@ Follow these rules on **every** session:
 
 ## 3. Account Pool & Session Moves
 
-- **Automatic leasing:** On your first generating call (`flow_generate`, `flow_agent_images`, `flow_music`, `flow_edit`, `flow_continue`, `flow_character`, `flow_character_edit`), `flow.py serve` automatically assigns the least busy Ready account to your session.
+- **Automatic leasing:** On your first generating call (`flow_generate`, `flow_agent_images`, `flow_music`, `flow_edit`, `flow_continue`, `flow_character`, `flow_character_edit`, `flow_extend`, `flow_new_project`), `flow.py serve` automatically assigns the least busy Ready account to your session.
 - **Credits out:** If the active account drops below `20` credits and its queue is empty, the pool automatically moves your session to the next Ready account between tool calls, or you can run `python flow.py switch` (when safe).
 - **Manual move from dashboard (`Move with jobs`):**
   - If the user moves your session in the Flow Control dashboard while jobs were waiting, your next Flow tool output includes a `[Flow Control]` notice.
@@ -69,6 +69,8 @@ Follow these rules on **every** session:
 | Generate stills | `flow_generate` (image) · `flow_agent_images` (batch up to 50) | **0** |
 | Generate video | `flow_generate` (video, pass `max_credits`) · `flow_wait` | ~7–100 |
 | Continue / Edit | `flow_continue` · `flow_edit` (**ask user first**) | ~20–40 |
+| Make a clip longer | `flow_extend` (**ask user first**, pass `max_credits`) | quoted first |
+| Captions / Transcript | `flow_transcribe` · `flow_captions` | 0 |
 | Download / List | `flow_assets` · `flow_download` (1080p/2K upscale = 0) | 0 |
 | Music | `flow_music` | ~10 Flow Music credits |
 | Voice & Rough Cut | `flow_narrate` · `flow_assemble` | 0 |

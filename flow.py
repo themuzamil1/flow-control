@@ -436,7 +436,7 @@ def open_music(slug):
 
 
 WORK_TOOLS = {"flow_generate", "flow_agent_images", "flow_music", "flow_edit", "flow_continue",
-              "flow_character", "flow_character_edit"}
+              "flow_character", "flow_character_edit", "flow_extend", "flow_new_project"}
 
 
 class Serve:

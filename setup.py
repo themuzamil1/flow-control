@@ -2,7 +2,7 @@
 """One-step setup for Flow Control (Windows 11).
 
 1. Checks Python 3.10+, Git, Node.js 20+ / npm, and Google Chrome.
-2. Clones GTAI-1/flow-mcp at pinned commit dc3b0cf into ./engine, applies
+2. Clones GTAI-1/flow-mcp at pinned commit 25be199 into ./engine, applies
    engine-patches/*.patch, and runs `npm install && npm run build`.
 3. Saves output folder configuration to ~/.flow-control/config.json.
 4. Generates ready-to-use MCP config snippets in ./mcp-configs/ for
@@ -11,6 +11,7 @@
    and desktop/startup shortcuts (Install Flow Control.cmd).
 """
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -21,7 +22,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 ENGINE_REPO = "https://github.com/GTAI-1/flow-mcp.git"
-ENGINE_COMMIT = "dc3b0cf"
+ENGINE_COMMIT = "25be199"
 ENGINE_BRANCH = "flow-control"
 ENGINE_DIR = HERE / "engine"
 PATCH_DIR = HERE / "engine-patches"
@@ -99,16 +100,22 @@ def setup_engine(git, npm, rebuild=False):
         run([git, "-C", ENGINE_DIR, "config", "user.email", "setup@flow-control.local"])
 
     branch = capture([git, "-C", ENGINE_DIR, "rev-parse", "--abbrev-ref", "HEAD"]).stdout.strip()
-    already_patched = branch == ENGINE_BRANCH and (ENGINE_DIR / "dist" / "index.js").exists()
+    # Running setup again after downloading a newer Flow Control rebuilds the engine when its version or patch changed.
+    want = hashlib.sha256(ENGINE_COMMIT.encode() + b"".join(p.read_bytes() for p in patches)).hexdigest()
+    marker = ENGINE_DIR / ".git" / "flow-control-version"
+    have = marker.read_text(encoding="utf-8").strip() if marker.exists() else ""
+    already_patched = branch == ENGINE_BRANCH and have == want and (ENGINE_DIR / "dist" / "index.js").exists()
 
-    if already_patched and not rebuild:
+    if rebuild:
+        already_patched = False
+    if already_patched:
         print(f"  Engine already on branch '{ENGINE_BRANCH}' and built. (Pass --rebuild to refresh.)")
         return
 
-    if branch != ENGINE_BRANCH or rebuild:
+    if not already_patched:
         capture([git, "-C", ENGINE_DIR, "am", "--abort"])
         run([git, "-C", ENGINE_DIR, "fetch", "--all", "--tags"])
-        run([git, "-C", ENGINE_DIR, "checkout", "-B", ENGINE_BRANCH, ENGINE_COMMIT])
+        run([git, "-C", ENGINE_DIR, "checkout", "-f", "-B", ENGINE_BRANCH, ENGINE_COMMIT])
         run([git, "-C", ENGINE_DIR, "am", *[str(p) for p in patches]])
 
     print("\n  Installing npm dependencies and building TypeScript engine...")
@@ -117,6 +124,7 @@ def setup_engine(git, npm, rebuild=False):
 
     if not (ENGINE_DIR / "dist" / "index.js").exists():
         sys.exit("Build finished, but engine/dist/index.js is missing.")
+    marker.write_text(want, encoding="utf-8")
     print("  Engine built successfully.")
 
 

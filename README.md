@@ -70,6 +70,12 @@ Also point your agent to **`AGENT_GUIDE.md`** (or let it auto-load the installed
 
 ---
 
+## Updating
+
+Close your agents, download the newest version of this folder (or run `git pull`) and double-click **`Setup.cmd`** again. It rebuilds the engine when there is something new. Your accounts and files stay as they are. Then reconnect `flow` in your agent.
+
+---
+
 ## Everyday CLI Commands
 
 Run from this folder (`python flow.py <command>`):
@@ -93,7 +99,7 @@ Run from this folder (`python flow.py <command>`):
 
 ## How Pacing, Credits & Flags Work
 
-- **Stills cost 0 credits.** Video clips spend monthly Flow credits (~7–15 for Omni Flash, ~10–100 for Veo depending on mode/length). Flow Music uses its own separate Flow Music credit balance (~10 per song).
+- **Stills cost 0 credits.** Video clips spend monthly Flow credits: at 720p, Omni 1.2 Flash is about 3 credits a second up to 10 s and 6 a second after that; Veo 3.1 Lite is about 10 a clip. Flow Music uses its own separate Flow Music credit balance (~10 per song).
 - **Default pace caps:** `24` generations/hour, `150` generations/day, a ~3 min break every `10` generations, and `30–75 s` pauses between generations.
   - To customize per account, edit `~/.flow-control/accounts/<slug>/limits.json` (`max_per_hour`, `max_per_day`, `break_every`, `break_seconds`, `pause_min_seconds`, `pause_max_seconds`). Changes apply live without restarting.
 - **Google `"unusual activity"` flags:** The account pauses in cool-down (`2 h`, doubling up to `24 h`). Waiting jobs resume automatically after cool-down—do not manually retry in Chrome.

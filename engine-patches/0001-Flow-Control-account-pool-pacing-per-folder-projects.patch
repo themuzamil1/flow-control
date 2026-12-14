@@ -1,30 +1,30 @@
-From b360a62aa82ade45ddc56613941f52e840965b6a Mon Sep 17 00:00:00 2001
+From 6a4773d3cadfcdc8898ac014a3fa8dd2cbc3a580 Mon Sep 17 00:00:00 2001
 From: Flow Control <noreply@users.noreply.github.com>
-Date: Mon, 14 Dec 2026 10:58:49 +0500
+Date: Mon, 14 Dec 2026 11:34:21 +0500
 Subject: [PATCH] Flow Control: account pool, pacing, per-folder projects, Flow
  Music and safer downloads
 
 ---
- src/chrome.ts     |   4 ++
- src/core.ts       | 179 ++++++++++++++++++++++++++++++++++++++++------
- src/flow.ts       | 103 +++++++++++++++++++++-----
- src/index.ts      |  16 ++++-
- src/music.ts      | 173 ++++++++++++++++++++++++++++++++++++++++++++
+ src/chrome.ts     |   4 +
+ src/core.ts       | 183 ++++++++++++++++++++++++++++++++++++++++------
+ src/flow.ts       | 148 ++++++++++++++++++++++++++++++-------
+ src/index.ts      |  16 +++-
+ src/music.ts      | 173 +++++++++++++++++++++++++++++++++++++++++++
  src/musiccheck.ts |  13 ++++
  src/playbook.ts   |   2 +-
- src/projects.ts   | 143 ++++++++++++++++++++++++++++++++++++
- src/queue.ts      | 170 +++++++++++++++++++++++++++++++++++++++++--
+ src/projects.ts   | 127 ++++++++++++++++++++++++++++++++
+ src/queue.ts      | 170 +++++++++++++++++++++++++++++++++++++++++-
  src/remote.ts     |   3 +-
- 10 files changed, 760 insertions(+), 46 deletions(-)
+ 10 files changed, 782 insertions(+), 57 deletions(-)
  create mode 100644 src/music.ts
  create mode 100644 src/musiccheck.ts
  create mode 100644 src/projects.ts
 
 diff --git a/src/chrome.ts b/src/chrome.ts
-index 3dd6ca0..662398b 100644
+index 825cf58..9a0676b 100644
 --- a/src/chrome.ts
 +++ b/src/chrome.ts
-@@ -56,6 +56,10 @@ async function launchChrome(): Promise<void> {
+@@ -59,6 +59,10 @@ async function launchChrome(): Promise<void> {
        `--remote-debugging-port=${CDP_PORT}`,
        "--no-first-run",
        "--no-default-browser-check",
@@ -36,23 +36,25 @@ index 3dd6ca0..662398b 100644
      ],
      { detached: true, stdio: "ignore" },
 diff --git a/src/core.ts b/src/core.ts
-index ef180a7..046fe9c 100644
+index 05054f6..71f9cb4 100644
 --- a/src/core.ts
 +++ b/src/core.ts
-@@ -1,19 +1,22 @@
+@@ -1,6 +1,6 @@
 -import { existsSync, mkdirSync, readdirSync, statSync } from "node:fs";
 +import { existsSync, mkdirSync, readFileSync, readdirSync, statSync } from "node:fs";
  import { homedir } from "node:os";
--import { isAbsolute, join, relative, resolve } from "node:path";
-+import { basename, isAbsolute, join, relative, resolve } from "node:path";
+-import { dirname, isAbsolute, join, relative, resolve } from "node:path";
++import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
  import { z } from "zod";
- import { assemble, localVoices, speakLocally } from "./assemble.js";
+ import { assemble, voiceTrack } from "./assemble.js";
  import { GEMINI_VOICES, geminiKey, saveGeminiKey, speakWithGemini } from "./gemini.js";
- import { extractLastFrame } from "./chain.js";
- import { characterLook, createCharacter, downloadAsset, trashAsset, editCharacter, getFlowState, listAssets, listCharacters, rememberCharacter, runAgentBatch, runContinue, runEdit, runGeneration } from "./flow.js";
+@@ -9,14 +9,17 @@ import { extractFirstFrame, extractFrameAt, extractLastFrame } from "./chain.js"
+ import { burnCaptions, captionedName, captionSetup, previewCaptions, transcribe } from "./captions.js";
+ import { presenter } from "./presenter.js";
+ import { CLASSIC_ASPECTS, IMAGE_ASPECTS, characterLook, createCharacter, createProject, downloadAsset, downloadCollection, trashAsset, editCharacter, getFlowState, listAssets, forgetCharacter, listCharacters, rememberCharacter, runAgentBatch, runContinue, runEdit, runExtend, runGeneration } from "./flow.js";
 -import { JobQueue, type Job } from "./queue.js";
 +import { JobQueue, type Job, type SceneParams } from "./queue.js";
- import { BIN, COMPUTER, IS_MAC, IS_WIN, moveToBin } from "./platform.js";
+ import { BIN, COMPUTER, moveToBin } from "./platform.js";
  import { TECHNIQUES, techniqueById } from "./techniques.js";
 +import { PER_FOLDER, loadProjects, openProjectFor, withPage } from "./projects.js";
 +import { runMusic } from "./music.js";
@@ -66,7 +68,7 @@ index ef180a7..046fe9c 100644
  
  const sceneSchema = z.object({
    prompt: z.string().min(1).describe("Full English prompt for one clip: action, shot and camera move, location, style, light, sound."),
-@@ -62,7 +65,7 @@ export const shapes = {
+@@ -131,7 +134,7 @@ export const shapes = {
    },
    cancel: { job_id: z.string() },
    retry: { job_ids: z.array(z.string()).optional().describe("Jobs to re-queue. Default: every failed job.") },
@@ -74,8 +76,8 @@ index ef180a7..046fe9c 100644
 +  assets: { kind: z.enum(["image", "video", "scene"]).optional(), project: z.string().min(1).optional().describe("The same folder name used in flow_generate: opens that folder's own Flow project first. Omit to use whatever project the Flow tab shows.") },
    download: {
      project: z.string().min(1).describe("Local folder name under the output root."),
-     assets: z.array(z.string().min(1)).min(1).max(30).describe("Titles (or title prefixes) from flow_assets, in the order they should be numbered."),
-@@ -136,12 +139,13 @@ export const shapes = {
+     assets: z.array(z.string().min(1)).max(30).default([]).describe("Titles (or title prefixes) from flow_assets, in the order they should be numbered."),
+@@ -374,12 +377,13 @@ export const shapes = {
        .optional()
        .describe("Skip the guard that refuses to run when Flow already holds a fresh-looking continuation of this clip. Only pass it when you have checked the grid and genuinely want another paid take."),
    },
@@ -91,15 +93,15 @@ index ef180a7..046fe9c 100644
      name: z.string().min(1).describe("Character to change, as listed by flow_characters."),
      change: z
        .string()
-@@ -161,6 +165,7 @@ export const shapes = {
-       ),
+@@ -402,6 +406,7 @@ export const shapes = {
+     title: z.string().max(80).optional().describe("Name for the new project, e.g. 'Desk lamp UGC ad'. Default: Flow's own date-and-time name."),
    },
    character: {
 +    project: z.string().min(1).optional().describe("The same folder name used in flow_generate: opens that folder's own Flow project first. Omit to use whatever project the Flow tab shows."),
      name: z.string().min(1).max(60).describe("Character name; scenes then reference it as 'asset:<name>' in reference_images."),
      describe: z
        .string()
-@@ -176,7 +181,24 @@ export const shapes = {
+@@ -422,7 +427,24 @@ export const shapes = {
      personality: z.string().max(500).optional().describe("How the character acts; Flow uses it when crafting scenes."),
      voice: z.string().optional().describe("Flow voice name, e.g. 'Charon' (male, informative) or 'Aoede' (female, breezy)."),
    },
@@ -124,24 +126,24 @@ index ef180a7..046fe9c 100644
  };
  
  type Args<K extends keyof typeof shapes> = z.infer<z.ZodObject<(typeof shapes)[K]>>;
-@@ -209,7 +231,7 @@ export interface Core {
-   voices(): Promise<unknown>;
+@@ -457,7 +479,7 @@ export interface Core {
    narrate(a: Args<"narrate">): Promise<unknown>;
+   new_project(a: Args<"new_project">): Promise<unknown>;
    character(a: Args<"character">): Promise<unknown>;
 -  characters(): Promise<unknown>;
 +  characters(a: Args<"characters">): Promise<unknown>;
    character_edit(a: Args<"character_edit">): Promise<unknown>;
    edit(a: Args<"edit">): Promise<unknown>;
-   trash(a: Args<"trash">): Promise<unknown>;
-@@ -217,6 +239,7 @@ export interface Core {
+   extend(a: Args<"extend">): Promise<unknown>;
+@@ -466,6 +488,7 @@ export interface Core {
    set_key(a: Args<"set_key">): Promise<unknown>;
    continue_shot(a: Args<"continue_shot">): Promise<unknown>;
    agent(a: Args<"agent">): Promise<unknown>;
 +  music(a: Args<"music">): Promise<unknown>;
    outputs(): Promise<unknown>;
- }
- 
-@@ -242,7 +265,13 @@ export const VOICES = [
+   transcribe(a: Args<"transcribe">): Promise<unknown>;
+   caption_preview(a: Args<"caption_preview">): Promise<unknown>;
+@@ -496,7 +519,13 @@ export const VOICES = [
  const BUSY = "A generation is running in the Flow tab. Wait for it to finish (flow_wait), then retry.";
  
  export class LocalCore implements Core {
@@ -156,9 +158,9 @@ index ef180a7..046fe9c 100644
      const { chain_from, reference_from } = job.params;
      if (reference_from) {
        const still = this.queue.get(reference_from)?.files.find((f) => /\.(jpe?g|png|webp)$/i.test(f));
-@@ -258,11 +287,19 @@ export class LocalCore implements Core {
-     if (job.params.agent_scenes) return runAgentBatch(job);
+@@ -522,11 +551,19 @@ export class LocalCore implements Core {
      if (job.params.edit_asset) return runEdit(job);
+     if (job.params.extend_asset) return runExtend(job);
      return runGeneration(job);
 -  });
 +  }
@@ -178,7 +180,7 @@ index ef180a7..046fe9c 100644
    }
  
    async generate({ project, scenes }: Args<"generate">) {
-@@ -311,6 +348,18 @@ export class LocalCore implements Core {
+@@ -593,6 +630,18 @@ export class LocalCore implements Core {
      return { output_dir, jobs: jobs.map(jobView) };
    }
  
@@ -197,7 +199,7 @@ index ef180a7..046fe9c 100644
    async wait({ job_ids, timeout_seconds }: Args<"wait">) {
      const pick = () => (job_ids ? job_ids.map((id) => this.queue.get(id)).filter((j): j is Job => Boolean(j)) : this.queue.list());
      const deadline = Date.now() + timeout_seconds * 1000;
-@@ -321,6 +370,7 @@ export class LocalCore implements Core {
+@@ -603,6 +652,7 @@ export class LocalCore implements Core {
      return {
        finished: jobs.every((j) => j.status !== "queued" && j.status !== "running"),
        pacing: this.queue.pausedReason,
@@ -205,7 +207,7 @@ index ef180a7..046fe9c 100644
        jobs: jobs.map(jobView),
      };
    }
-@@ -338,9 +388,77 @@ export class LocalCore implements Core {
+@@ -645,9 +695,79 @@ export class LocalCore implements Core {
      return { jobs: jobs.map(jobView) };
    }
  
@@ -225,11 +227,13 @@ index ef180a7..046fe9c 100644
 +    const jobs: { id: string; params: SceneParams }[] = [];
 +    const blocked: { id: string; params: SceneParams; missing: string[]; looks: Record<string, string> }[] = [];
 +    for (const j of queued) {
-+      const params: SceneParams = { ...j.params, reference_images: j.params.reference_images && [...j.params.reference_images] };
++      // agent_ref_assets names uploads in the old project; without it the new account uploads the files again.
++      const params: SceneParams = { ...j.params, agent_ref_assets: undefined, reference_images: j.params.reference_images && [...j.params.reference_images] };
 +      // These live inside the old account's Flow project, so the new account cannot see them.
 +      const missing = [
 +        ...[params.first_frame, params.last_frame, ...(params.reference_images ?? [])].filter((r): r is string => Boolean(r?.startsWith("asset:"))),
-+        ...[params.edit_asset, params.continue_from, ...(params.attach ?? [])].filter((r): r is string => Boolean(r)).map((r) => `asset:${r}`),
++        ...(params.agent_refs ?? []).map((r) => r.image).filter((r) => r.startsWith("asset:")),
++        ...[params.edit_asset, params.extend_asset, params.continue_from, ...(params.attach ?? [])].filter((r): r is string => Boolean(r)).map((r) => `asset:${r}`),
 +      ];
 +      if (params.reference_from && !moving.has(params.reference_from)) {
 +        const still = this.queue.get(params.reference_from)?.files.find((f) => /\.(jpe?g|png|webp)$/i.test(f));
@@ -284,8 +288,8 @@ index ef180a7..046fe9c 100644
 +    });
    }
  
-   async download({ project, assets, quality }: Args<"download">) {
-@@ -351,6 +469,8 @@ export class LocalCore implements Core {
+   async download({ project, assets, quality, collection }: Args<"download">) {
+@@ -659,6 +779,8 @@ export class LocalCore implements Core {
      // Numbering from 1 every call overwrote clips fetched earlier - it destroyed a finished shot once. Carry on from
      // the highest clip-NN already on disk instead.
      let next = Math.max(0, ...readdirSync(dir).map((f) => Number(f.match(/^clip-(\d+)/)?.[1] ?? 0))) + 1;
@@ -294,15 +298,15 @@ index ef180a7..046fe9c 100644
      for (const name of assets) {
        try {
          files.push(...(await downloadAsset(name, join(dir, `clip-${String(next++).padStart(2, "0")}`), quality)));
-@@ -359,6 +479,7 @@ export class LocalCore implements Core {
+@@ -667,6 +789,7 @@ export class LocalCore implements Core {
        }
      }
      return { dir, files };
 +    });
    }
  
-   async assemble({ project, ...rest }: Args<"assemble">) {
-@@ -417,7 +538,10 @@ export class LocalCore implements Core {
+   async assemble({ project, voice_lines, ...rest }: Args<"assemble">) {
+@@ -759,7 +882,10 @@ export class LocalCore implements Core {
      // while Flow carries on and charges for it. Re-running then spends twice, which is exactly what happened on
      // 2026-09-20. Flow's own grid is the only honest record, so ask it before starting another paid generation.
      if (!force) {
@@ -314,7 +318,7 @@ index ef180a7..046fe9c 100644
        const source = from_asset.toLowerCase();
        const echo = recent.find((a) => {
          const n = a.name.toLowerCase();
-@@ -457,22 +581,31 @@ export class LocalCore implements Core {
+@@ -799,21 +925,27 @@ export class LocalCore implements Core {
      return { trashed: target, to: moveToBin(target), bin: BIN };
    }
  
@@ -328,6 +332,13 @@ index ef180a7..046fe9c 100644
 +    });
    }
  
+   async new_project({ title }: Args<"new_project">) {
+     if (this.queue.busy) throw new Error(BUSY);
+-    const made = await createProject(title);
++    const made = await withPage(() => createProject(title));
+     return { ...made, note: "The Flow window now has this empty project open; every generation goes into it. Characters belong to a project, so make them again here." };
+   }
+ 
    async character(a: Args<"character">) {
      if (this.queue.busy) throw new Error(BUSY);
      if (!a.image && !a.describe) throw new Error("Pass either `describe` (Flow draws the portrait) or `image`.");
@@ -336,7 +347,10 @@ index ef180a7..046fe9c 100644
 +      await openProjectFor(a.project && basename(projectDir(a.project)), true);
 +      return createCharacter(a);
 +    });
-     if (a.describe) rememberCharacter(a.name, a.describe);
+     // Every scene quotes the saved description in its character lock, so a character made from a picture must not
+     // inherit an older description saved under the same name: it described someone else (a "Maya" with a ponytail and
+     // a mustard sweater, when the new picture showed loose hair and a grey tee).
+@@ -823,9 +955,12 @@ export class LocalCore implements Core {
      return { ...made, use_as: `asset:${a.name}` };
    }
  
@@ -351,7 +365,7 @@ index ef180a7..046fe9c 100644
      // Every scene that references the character quotes this description in its character lock, so it has to describe
      // the NEW look - "deep navy coat" left in it would argue with a portrait whose coat is now red.
      if (look) rememberCharacter(name, look);
-@@ -480,9 +613,13 @@ export class LocalCore implements Core {
+@@ -833,9 +968,13 @@ export class LocalCore implements Core {
      return { ...out, use_as: `asset:${name}` };
    }
  
@@ -368,7 +382,7 @@ index ef180a7..046fe9c 100644
  
    // Panel only: deliberately NOT registered as an MCP tool, so a key typed into Flow Studio never reaches Claude.
 diff --git a/src/flow.ts b/src/flow.ts
-index 3413fd8..ef60f47 100644
+index 24dd0e8..9a65453 100644
 --- a/src/flow.ts
 +++ b/src/flow.ts
 @@ -5,6 +5,7 @@ import type { Locator, Page } from "playwright-core";
@@ -393,7 +407,16 @@ index 3413fd8..ef60f47 100644
    }
    return state;
  }
-@@ -95,6 +97,14 @@ async function readCredits(page: Page): Promise<number | undefined> {
+@@ -127,7 +129,7 @@ async function pickAgentImageModel(page: Page): Promise<void> {
+ // Since 2026-11-24 an agent conversation stays open as a panel docked on the right (`flow-agent-panel`, header with
+ // "Open session history", "Agent settings", "Close"). While it shows, the page's own prompt box, Settings trigger and
+ // Flow Agent switch are gone, so every job that needs the plain composer closes it first. Closing it ends nothing.
+-async function closeAgentPanel(page: Page): Promise<void> {
++export async function closeAgentPanel(page: Page): Promise<void> {
+   const close = page.locator("flow-agent-panel .agent-panel-header").getByRole("button", { name: "Close", exact: true });
+   if (await close.isVisible().catch(() => false)) {
+     await close.click({ timeout: 5000 }).catch(() => {});
+@@ -153,6 +155,14 @@ async function readCredits(page: Page): Promise<number | undefined> {
    try {
      await link.waitFor({ state: "visible", timeout: 5000 });
      const n = Number((await link.innerText()).replace(/[^\d]/g, ""));
@@ -408,7 +431,7 @@ index 3413fd8..ef60f47 100644
      return Number.isNaN(n) ? undefined : n;
    } finally {
      await dismissOverlays(page);
-@@ -161,6 +171,40 @@ export async function newErrorTiles(page: Page, known: Iterable<string>): Promis
+@@ -220,6 +230,40 @@ export async function newErrorTiles(page: Page, known: Iterable<string>): Promis
    }, [[...known], TILE_ID_JS] as [string[], string]);
  }
  
@@ -446,10 +469,10 @@ index 3413fd8..ef60f47 100644
 +  return n;
 +}
 +
- // Flow's Retry replaces the failed tile with a fresh render of the same prompt and settings, free of charge.
- // Tiles produced by Agent mode only offer Delete, so the button may not be there at all.
- async function retryErrorTile(page: Page, tile: Locator): Promise<boolean> {
-@@ -196,12 +240,19 @@ export async function retryNewErrorTiles(
+ // Flow says WHY on the tile (".error-message-text"): a busy server, or a policy refusal such as "This prompt might
+ // violate our policies about generating prominent people". The second never succeeds on retry, so it must not be
+ // retried and the user must see Flow's own words, not a generic "failed".
+@@ -267,12 +311,19 @@ export async function retryNewErrorTiles(
            const id = (eval(js) as (t: Element) => string | undefined)(tile);
            const name = tile.getAttribute("aria-label");
            if ((id && seen.has(id)) || (name && seen.has(name))) return "known";
@@ -471,8 +494,18 @@ index 3413fd8..ef60f47 100644
          found = true;
          errors++;
          if (dryRun) break;
-@@ -258,6 +309,9 @@ async function waitForNewMedia(page: Page, before: string[], count: number, time
-   let failures = 0;
+@@ -321,6 +372,9 @@ export async function freshMedia(page: Page, before: string[], kind?: MediaKind)
+         // user's clip. A video without its thumbnail counts as busy.
+         busy:
+           /\d+%/.test((t as HTMLElement).innerText) ||
++          // An image starts the same way: no "NN%" for a moment, then Flow's own title while it is still at 99%
++          // (seen 2026-12-14: "Flow's tile menu did not open"). Flow marks every unfinished tile as pending.
++          !!t.querySelector("flow-pending-tile") ||
+           (!!t.querySelector("flow-video-tile") && !t.querySelector('img[alt="Generated video thumbnail"], video')),
+       }));
+     },
+@@ -337,6 +391,9 @@ async function waitForNewMedia(page: Page, before: string[], count: number, time
+   let seen = "";
    while (Date.now() < deadline) {
      await pause(page, 2000);
 +    // Checked before anything else: a flagged error tile has a title, so freshMedia counts it as a finished result and
@@ -480,8 +513,8 @@ index 3413fd8..ef60f47 100644
 +    if (await newFlaggedTiles(page, before)) throw botFlagError();
      const fresh = await freshMedia(page, before, kind);
      // New tiles are listed first, so anything beyond the requested count is not ours.
-     if (fresh.length >= count) return fresh.slice(0, count);
-@@ -368,13 +422,14 @@ const ASSET_PREFIX = "asset:";
+     if (fresh.length >= count) {
+@@ -540,13 +597,14 @@ const ASSET_PREFIX = "asset:";
  // Waits for THIS upload by its own name until Flow has finished processing it (its picture carries a media id), so
  // a half-processed upload can never be taken for the next generation's result.
  async function waitForUpload(page: Page, name: string, timeoutMs: number): Promise<void> {
@@ -503,7 +536,7 @@ index 3413fd8..ef60f47 100644
    await pause(page, 1000);
  }
  
-@@ -502,7 +557,7 @@ let downloadsReady = false;
+@@ -702,7 +760,7 @@ let downloadsReady = false;
  
  // Playwright keeps a download in a per-connection temp file it can delete from under us; pointing Chrome itself at a
  // directory we own makes the bytes ours the moment they land.
@@ -512,7 +545,7 @@ index 3413fd8..ef60f47 100644
    // Setting this once per process was not enough: another CDP client attaching resets it browser-wide, and Chrome
    // quietly goes back to ~/Downloads. Every file we "could not download" tonight was sitting there the whole time,
    // so this is re-asserted before every single download rather than cached behind a flag.
-@@ -516,14 +571,14 @@ async function useOwnDownloadDir(page: Page): Promise<void> {
+@@ -716,16 +774,17 @@ async function useOwnDownloadDir(page: Page): Promise<void> {
  const SYSTEM_DOWNLOADS = join(homedir(), "Downloads");
  
  // Everything already sitting in either folder, so a new arrival can be told apart from what was there before.
@@ -527,9 +560,13 @@ index 3413fd8..ef60f47 100644
 -async function waitForDownloadedFile(page: Page, before: Set<string>, timeoutMs: number): Promise<string> {
 +export async function waitForDownloadedFile(page: Page, before: Set<string>, timeoutMs: number): Promise<string> {
    const deadline = Date.now() + timeoutMs;
-   let stable: { path: string; size: number } | undefined;
+-  let stable: { path: string; size: number } | undefined;
++  // Sizes per file: with one shared value, two files arriving together took turns and neither ever looked finished.
++  const sizes = new Map<string, number>();
    while (Date.now() < deadline) {
-@@ -534,12 +589,19 @@ async function waitForDownloadedFile(page: Page, before: Set<string>, timeoutMs:
+     // Every quarter second: an image is there in well under a second, and a size that held still across two checks
+     // still proves Chrome has finished writing it.
+@@ -736,13 +795,20 @@ async function waitForDownloadedFile(page: Page, before: Set<string>, timeoutMs:
        if (!existsSync(dir)) continue;
        for (const f of readdirSync(dir)) {
          if (before.has(`${dir}/${f}`) || f.endsWith(".crdownload") || f.startsWith(".")) continue;
@@ -540,26 +577,67 @@ index 3413fd8..ef60f47 100644
      for (const path of candidates) {
        const size = statSync(path).size;
 -      if (stable?.path === path && stable.size === size && size > 0) return path;
-+      if (stable?.path === path && stable.size === size && size > 0) {
+-      stable = { path, size };
++      if (sizes.get(path) === size && size > 0) {
 +        if (!path.startsWith(SYSTEM_DOWNLOADS)) return path;
 +        // The user's own folder: copy, never move, so an unrelated download of theirs is left where it was.
 +        const copy = join(DOWNLOAD_DIR, `${Date.now()}-${basename(path)}`);
 +        copyFileSync(path, copy);
 +        return copy;
 +      }
-       stable = { path, size };
++      sizes.set(path, size);
      }
    }
-@@ -755,7 +817,7 @@ export async function runGeneration(job: Job): Promise<string[]> {
-   const s = job.params;
+   throw new Error("Flow started the download but no file arrived in either the tool's folder or ~/Downloads.");
+@@ -1256,6 +1322,27 @@ async function ensureProjectGrid(page: Page): Promise<void> {
+   await scrollToTop(page);
+ }
  
++// Empties the composer before a job: prompt text and whatever an earlier job that stopped half-way left attached. Left
++// in place, old ingredients would be added to the next job. "Clear prompt" comes first, then each chip's own remove
++// button, then a reload, which Flow always answers with an empty composer.
++async function clearComposer(page: Page): Promise<void> {
++  const clear = page.getByRole("button", { name: "Clear prompt" });
++  if (await clear.isVisible().catch(() => false)) {
++    await clear.click();
++    await pause(page, 400);
++  }
++  const chips = page.locator("flow-base-prompt-box flow-image-ingredient-chip button.chip-container");
++  for (let i = 0; i < 12 && (await chips.count().catch(() => 0)); i++) {
++    await chips.first().click({ timeout: 4000 }).catch(() => {});
++    await pause(page, 300);
++  }
++  if (!(await chips.count().catch(() => 0))) return;
++  await page.reload({ waitUntil: "domcontentloaded" });
++  await page.getByRole("button", { name: "Start generation" }).first().waitFor({ state: "visible", timeout: 30_000 }).catch(() => {});
++  await ensureProjectGrid(page);
++  if (await chips.count().catch(() => 0)) throw new Error("Attachments from an earlier job are stuck in Flow's prompt box and would not clear. Nothing was generated.");
++}
++
+ // Drives one generation in the Flow tab and returns the downloaded file paths.
+ export async function runGeneration(job: Job): Promise<string[]> {
+   const state = await getFlowState();
+@@ -1266,8 +1353,7 @@ export async function runGeneration(job: Job): Promise<string[]> {
    await ensureProjectGrid(page);
--  const agent = page.getByRole("button", { name: "Agent", exact: true });
-+  const agent = page.getByRole("button", { name: /^(Flow )?Agent$/ });
-   if ((await agent.getAttribute("aria-pressed")) === "true") await agent.click();
-   const clear = page.getByRole("button", { name: "Clear prompt" });
-   if (await clear.isVisible().catch(() => false)) await clear.click();
-@@ -1150,6 +1212,7 @@ export async function createCharacter(c: CharacterParams, job?: Job): Promise<{
+   await closeAgentPanel(page);
+   await setAgentMode(page, false);
+-  const clear = page.getByRole("button", { name: "Clear prompt" });
+-  if (await clear.isVisible().catch(() => false)) await clear.click();
++  await clearComposer(page);
+ 
+   job.credits = await applySettings(page, job);
+   if (job.credits > s.max_credits) {
+@@ -1497,8 +1583,7 @@ export async function editCharacter(name: string, change?: string, job?: Job): P
+   }
+ 
+   await leaveCharacterEditor(page);
+-  const clear = page.getByRole("button", { name: "Clear prompt" });
+-  if (await clear.isVisible().catch(() => false)) await clear.click();
++  await clearComposer(page);
+   return { name, portrait, note };
+ }
+ 
+@@ -1701,6 +1786,7 @@ export async function createCharacter(c: CharacterParams, job?: Job): Promise<{
      const chooser = page.waitForEvent("filechooser", { timeout: 10_000 });
      await page.getByRole("button", { name: "Upload", exact: true }).click();
      await (await chooser).setFiles(image);
@@ -567,43 +645,71 @@ index 3413fd8..ef60f47 100644
    }
    await page.waitForURL(/\/character\/[0-9a-f-]{36}/, { timeout: 90_000 });
    const url = page.url();
-@@ -1256,7 +1319,7 @@ export async function runEdit(job: Job): Promise<string[]> {
- // mode on then breaks the NEXT job, which expects the plain composer - a free character build failed that way. So this
- // confirms the toggle actually landed rather than assuming the click worked.
- async function setAgentMode(page: Page, on: boolean): Promise<void> {
--  const agent = page.getByRole("button", { name: "Agent", exact: true });
-+  const agent = page.getByRole("button", { name: /^(Flow )?Agent$/ });
-   // Playwright says why a click did not land ("<div ...> intercepts pointer events", "element is not visible"); keep
-   // that, so a failure names what was in the way instead of guessing.
-   let why = "";
-@@ -1612,6 +1675,7 @@ export async function runAgentBatch(job: Job): Promise<string[]> {
-       agentTimedOut ||= out.timedOut;
-       failedTiles = out.failedTiles;
-       if (!out.produced) break; // the agent delivered nothing this round: stop asking it
-+      if (botFlagRaised()) break; // Google flagged the account: asking again only deepens it
-     }
-   } catch (err) {
-     // Agent mode could not be used (2026-10-13: "Could not switch Agent mode on" failed a whole 11-image batch with
-@@ -1629,9 +1693,12 @@ export async function runAgentBatch(job: Job): Promise<string[]> {
+@@ -1732,8 +1818,7 @@ export async function createCharacter(c: CharacterParams, job?: Job): Promise<{
+   await page.waitForURL((u) => !/\/character/.test(u.pathname), { timeout: 15_000 }).catch(() => page.goto(inEnglish(projectUrl)));
+   await pause(page, 1000);
+   // Flow drops the new character into the composer; leave the composer empty for the next job.
+-  const clear = page.getByRole("button", { name: "Clear prompt" });
+-  if (await clear.isVisible().catch(() => false)) await clear.click();
++  await clearComposer(page);
+   await showAllMedia(page);
+   if (c.describe) rememberCharacter(c.name, c.describe);
+   return { name: c.name, url, portrait };
+@@ -1990,7 +2075,7 @@ async function closeAgentSession(page: Page): Promise<void> {
+   }
+   await closeAgentPanel(page);
+   const clear = page.getByRole("button", { name: "Clear prompt" });
+-  if (await clear.isVisible().catch(() => false)) await clear.click();
++  if (await clear.isVisible().catch(() => false)) await clearComposer(page);
+   else {
+     await composerBox(page).click();
+     await page.keyboard.press("ControlOrMeta+a");
+@@ -2088,8 +2173,7 @@ async function agentRound(
+   const beforeNames = new Set<string>(seenBefore.filter((a) => !a.id).map((a) => a.name));
+   await scrollToTop(page);
+ 
+-  const clear = page.getByRole("button", { name: "Clear prompt" });
+-  if (await clear.isVisible().catch(() => false)) await clear.click();
++  await clearComposer(page);
+   // Reference images ride along as ingredient chips, attached the way the + button does, once per round (the composer
+   // is cleared between rounds). The script then names them, and each scene says which ones it uses.
+   const refs = s.agent_refs ?? [];
+@@ -2385,6 +2469,7 @@ export async function runAgentBatch(job: Job): Promise<string[]> {
+         const out = await agentRound(page, job, scenes, chunk, round > 0, files, done);
+         agentTimedOut ||= out.timedOut;
+         failedTiles = out.failedTiles;
++        if (botFlagRaised()) break rounds; // Google flagged the account: asking again only deepens it
+         if (!out.produced) {
+           // The agent drew nothing for a whole request: stop asking it, and never quietly switch to one by one.
+           if (!done.size) agentProblem = `it drew nothing${out.reply ? `; it said: "${out.reply}"` : ""}.`;
+@@ -2425,7 +2510,13 @@ export async function runAgentBatch(job: Job): Promise<string[]> {
  
    // Anything the agent still has not delivered is generated one by one, which is slower but exact.
    const missing = scenes.map((_, i) => i).filter((i) => !done.has(i));
 +  const flagged = botFlagRaised();
-+  if (flagged) missing.length = 0; // no one-by-one re-runs while Google's flag is up; flow_retry after the cool-down
    const failed: number[] = [];
-   const base = Number(s.file_stem.match(/\d+/)?.[0] ?? 1);
++  if (flagged) {
++    // No one-by-one re-runs while Google's flag is up; flow_retry makes just these after the cool-down.
++    failed.push(...missing.map(numberOf));
++    missing.length = 0;
++  }
+   const stillFails = Number(process.env.FLOW_MCP_SIMULATE_FAILED ?? 0); // test hook: pretend this scene failed for good
+   // A scene made one by one keeps its references: the uploaded copies when there are some, else the original files.
+   const refsFor = (i: number): string[] | undefined => {
+@@ -2446,6 +2537,7 @@ export async function runAgentBatch(job: Job): Promise<string[]> {
+     missing.length = 0;
+   }
    for (const [n, i] of missing.entries()) {
 +    if (botFlagRaised()) break;
-     job.progress = `re-running scene ${i + 1} one by one (${n + 1}/${missing.length})`;
-     const single: Job = {
-       ...job,
-@@ -1668,11 +1735,13 @@ export async function runAgentBatch(job: Job): Promise<string[]> {
-     `${done.size} of ${scenes.length} scenes came from the agent`,
+     job.progress = `re-running scene ${numberOf(i)} one by one (${n + 1}/${missing.length})`;
+     if (numberOf(i) === stillFails && !job.params.agent_numbers) {
+       failed.push(numberOf(i));
+@@ -2491,10 +2583,12 @@ export async function runAgentBatch(job: Job): Promise<string[]> {
+     s.agent_refs?.length ? `${s.agent_refs.length} reference image(s) attached` : "",
      agentRetries ? `${agentRetries} asked again` : "",
      failedTiles ? `${failedTiles} tile(s) failed in Flow` : "",
 +    flagged ? "Google flagged unusual activity, so the missing scenes were NOT re-run; the queue is cooling down" : "",
-     missing.length ? `${missing.length - failed.length} re-run one by one` : "",
-     failed.length ? `still failed: scene ${failed.join(", ")} (use Retry)` : "",
+     missing.length > failed.length ? `${missing.length - failed.length} re-run one by one` : "",
    ]
      .filter(Boolean)
      .join(" · ");
@@ -612,15 +718,15 @@ index 3413fd8..ef60f47 100644
  
    if (balance !== undefined && left !== undefined) job.credits = balance - left;
 diff --git a/src/index.ts b/src/index.ts
-index 913455e..77ebac3 100644
+index a039d7d..0d4a65c 100644
 --- a/src/index.ts
 +++ b/src/index.ts
 @@ -101,13 +101,25 @@ server.registerTool(
    {
      title: "Queue Flow generations",
      description:
--      "Queue one clip or image per scene in the open Flow project. Runs one at a time with human-like pauses and spends the user's Google AI credits (approx. per video: Omni 1.1 Flash 7-12, Veo 3.1 Lite 10, Fast 20, Quality 100; images 0). Each scene is checked against max_credits using Flow's own quote before anything is spent. Returns job ids immediately; use flow_wait for results.",
-+      "Queue one clip or image per scene. Each `project` folder gets its own Flow project (created on first use, titled after the folder), so sessions never mix work. Runs one at a time with human-like pauses and spends the user's Google AI credits (approx. per video: Omni 1.1 Flash 7-12, Veo 3.1 Lite 10, Fast 20, Quality 100; images 0). Each scene is checked against max_credits using Flow's own quote before anything is spent. Returns job ids immediately; use flow_wait for results.",
+-      "Queue one clip or image per scene in the open Flow project. Runs one at a time with human-like pauses and spends the user's Google AI credits (per video, at 720p: Omni 1.2 Flash 3 a second up to 10 s and 6 a second after, so 30 for 10 s and 60 for 15 s; at 360p a third of that; Veo 3.1 Lite 10; images 0). Each scene is checked against max_credits using Flow's own quote before anything is spent. Returns job ids immediately; use flow_wait for results.",
++      "Queue one clip or image per scene. Each `project` folder gets its own Flow project (created on first use, titled after the folder), so sessions never mix work. Runs one at a time with human-like pauses and spends the user's Google AI credits (per video, at 720p: Omni 1.2 Flash 3 a second up to 10 s and 6 a second after, so 30 for 10 s and 60 for 15 s; at 360p a third of that; Veo 3.1 Lite 10; images 0). Each scene is checked against max_credits using Flow's own quote before anything is spent. Returns job ids immediately; use flow_wait for results.",
      inputSchema: shapes.generate,
      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
    },
@@ -642,7 +748,7 @@ index 913455e..77ebac3 100644
  server.registerTool(
    "flow_wait",
    {
-@@ -245,7 +257,7 @@ server.registerTool(
+@@ -268,7 +280,7 @@ server.registerTool(
      inputSchema: shapes.characters,
      annotations: { readOnlyHint: true, openWorldHint: true },
    },
@@ -850,7 +956,7 @@ index 0000000..da8abd2
 +  },
 +);
 diff --git a/src/playbook.ts b/src/playbook.ts
-index 96d8354..ac027fc 100644
+index 9d03443..a1bbf5a 100644
 --- a/src/playbook.ts
 +++ b/src/playbook.ts
 @@ -4,7 +4,7 @@ export const PLAYBOOK = {
@@ -859,18 +965,19 @@ index 96d8354..ac027fc 100644
      "Tell the user the expected credit total before queueing anything that costs credits.",
 -    "Call flow_wait repeatedly until finished is true; scenes run one at a time with 25-70 s pauses.",
 +    "Call flow_wait repeatedly until finished is true; scenes run one at a time, 30-75 s apart, at most 24 an hour and 150 a day (a short break after every 10). Queue only what the job needs; if limits.cooldown_until is set, Google flagged the account: tell the user and wait.",
+     "To put the spoken words on screen: FIRST call flow_transcribe on the film (with `language`), show the user the words, flag anything that looks misheard (names especially, and words run together), propose the fixes, and wait for the user to confirm or correct them. Only then call flow_captions once, passing the agreed words as `text` (style bold for short-form, clean for subtitles).",
+     "If an image batch finishes with \"still failed: scene ...\" in its note, call flow_retry with its job id: only those images are made again, under their own scene numbers.",
      "No call blocks for more than about 45 s. A reply with still_working and a task_id means Flow is still busy with it: pass the task_id to flow_wait, and never repeat the call.",
-   ],
-   models: {
 diff --git a/src/projects.ts b/src/projects.ts
 new file mode 100644
-index 0000000..f6ca62e
+index 0000000..d2bad53
 --- /dev/null
 +++ b/src/projects.ts
-@@ -0,0 +1,143 @@
+@@ -0,0 +1,127 @@
 +import { existsSync, readFileSync, writeFileSync } from "node:fs";
 +import { join } from "node:path";
 +import { HOME_DIR, getFlowPage, inEnglish } from "./chrome.js";
++import { closeAgentPanel, closeWhatsNew } from "./flow.js";
 +
 +// One Flow project per output folder.
 +// Several agent sessions share one Flow account, one Chrome tab and one queue. Before this, every job landed in
@@ -942,29 +1049,12 @@ index 0000000..f6ca62e
 +  return true;
 +}
 +
-+// A new account opens with Flow's "What's new" changelog over the page, and new projects open the
-+// Agent chat panel, which removes the composer's Agent switch. Either one fails every job, so both are cleared here,
-+// inside the page lock, before a job starts. Get started stays disabled until the changelog's Next is pressed.
++// What can cover a project before a job starts: the upload rights notice, Flow's "What's new" slides, and the docked
++// Agent panel that new projects open with.
 +async function clearFirstRun(page: Awaited<ReturnType<typeof getFlowPage>>): Promise<void> {
 +  await acceptUploadRights(page);
-+  const start = page.getByRole("button", { name: "Get started", exact: true });
-+  if (await start.isVisible().catch(() => false)) {
-+    for (let i = 0; i < 12 && (await start.isDisabled().catch(() => false)); i++) {
-+      for (const frame of page.frames()) {
-+        const next = frame.locator("label.next-btn").first();
-+        if (await next.isVisible().catch(() => false)) await next.click({ timeout: 3000 }).catch(() => {});
-+      }
-+      await page.waitForTimeout(700);
-+    }
-+    await start.click({ timeout: 5000 }).catch(() => {});
-+    await page.waitForTimeout(1000);
-+  }
-+  const toggle = page.getByRole("button", { name: /^(Flow )?Agent$/ });
-+  const close = page.locator("flow-agent-panel").getByRole("button", { name: "Close", exact: true });
-+  if (!(await toggle.count().catch(() => 0)) && (await close.isVisible().catch(() => false))) {
-+    await close.click({ timeout: 5000 }).catch(() => {});
-+    await toggle.first().waitFor({ state: "visible", timeout: 8000 }).catch(() => {});
-+  }
++  await closeWhatsNew(page);
++  await closeAgentPanel(page);
 +}
 +
 +// Makes the Flow tab show the project that belongs to `folder`. With create=false a folder that has no project yet
@@ -1012,7 +1102,7 @@ index 0000000..f6ca62e
 +  return entry;
 +}
 diff --git a/src/queue.ts b/src/queue.ts
-index c7c0e10..4498a6f 100644
+index c6e75fc..8347c34 100644
 --- a/src/queue.ts
 +++ b/src/queue.ts
 @@ -1,10 +1,14 @@
@@ -1029,9 +1119,9 @@ index c7c0e10..4498a6f 100644
 -  type: "video" | "image";
 +  type: "video" | "image" | "music";
    max_credits: number;
-   duration?: 4 | 6 | 8 | 10;
+   duration?: number;
    resolution?: "360p" | "720p";
-@@ -23,6 +27,10 @@ export interface SceneParams {
+@@ -35,6 +39,10 @@ export interface SceneParams {
    continue_mode?: "exact" | "likeness";
    retries?: number;
    download_quality?: "original" | "upscaled";
@@ -1042,7 +1132,7 @@ index c7c0e10..4498a6f 100644
    output_dir: string;
    file_stem: string;
  }
-@@ -45,17 +53,128 @@ export type JobRunner = (job: Job) => Promise<string[]>;
+@@ -59,17 +67,128 @@ export type JobRunner = (job: Job) => Promise<string[]>;
  
  // Flow is driven like a careful person would: one generation at a time, with a
  // randomised pause between them.
@@ -1173,7 +1263,7 @@ index c7c0e10..4498a6f 100644
    add(params: SceneParams): Job {
      const job: Job = {
        id: randomUUID().slice(0, 8),
-@@ -70,6 +189,16 @@ export class JobQueue {
+@@ -84,6 +203,16 @@ export class JobQueue {
      return job;
    }
  
@@ -1190,7 +1280,7 @@ index c7c0e10..4498a6f 100644
    get busy(): boolean {
      return this.list().some((j) => j.status === "running");
    }
-@@ -110,8 +239,28 @@ export class JobQueue {
+@@ -124,8 +253,28 @@ export class JobQueue {
        for (;;) {
          const job = this.list().find((j) => j.status === "queued");
          if (!job) return;
@@ -1220,7 +1310,7 @@ index c7c0e10..4498a6f 100644
            const remaining = this.lastFinished + pause - Date.now();
            if (remaining > 0) {
              this.pausedReason = `pacing: next generation in ${Math.ceil(remaining / 1000)}s`;
-@@ -122,12 +271,25 @@ export class JobQueue {
+@@ -136,12 +285,25 @@ export class JobQueue {
          if (job.status !== "queued") continue;
          job.status = "running";
          job.attempts++;
@@ -1247,16 +1337,16 @@ index c7c0e10..4498a6f 100644
            // is re-queued here. Timeouts are never retried automatically: they may still have spent credits.
            const retryable = /agent finished without creating/i.test(job.error);
 diff --git a/src/remote.ts b/src/remote.ts
-index 8bf3224..9618b52 100644
+index 37bc4df..0815a37 100644
 --- a/src/remote.ts
 +++ b/src/remote.ts
-@@ -26,7 +26,8 @@ export class RemoteCore implements Core {
-   voices = () => call("voices", {});
-   narrate = (a: unknown) => call("narrate", a);
-   character = (a: unknown) => call("character", a);
+@@ -71,7 +71,8 @@ export class RemoteCore implements Core {
+   narrate = narrateHere;
+   new_project = (a: unknown) => call("new_project", a);
+   character = (a: unknown) => call("character", stageFiles(a));
 -  characters = () => call("characters", {});
 +  characters = (a: unknown) => call("characters", a);
 +  music = (a: unknown) => call("music", a);
    character_edit = (a: unknown) => call("character_edit", a);
    edit = (a: unknown) => call("edit", a);
-   trash = (a: unknown) => call("trash", a);
+   extend = (a: unknown) => call("extend", a);
