@@ -4,7 +4,6 @@ Run **Google Flow** (`flow.google.com`) and **Google Flow Music** (`flowmusic.ap
 
 > **Read this first.** This is an unofficial tool that automates a consumer website. It is not affiliated with Google, automated use may be against Google's terms, and Google can limit or suspend an account. Use only accounts that belong to you, keep them separate from your important ones, and use it at your own risk. It can also break whenever Google changes Flow.
 
-Built on top of [flow-mcp](https://github.com/GTAI-1/flow-mcp) by GTAI-1, which setup downloads from its own repository, plus one Flow Control patch for multi-account pooling, cool-downs on Google flags, per-project Flow tabs, Flow Music, and live session handoff.
 
 ---
 
